@@ -71,6 +71,33 @@ def is_safe_guest_reply(reply: str) -> bool:
     return bool(reply.strip()) and not any(pattern.search(reply) for pattern in UNSAFE_REPLY_PATTERNS)
 
 
+GREEK_CHARS = re.compile(r"[Ͱ-Ͽἀ-῿]")
+
+NOT_GREEK_REMINDER = (
+    "IMPORTANT: The guest did not write in Greek. Reply in the guest's language, never in Greek."
+)
+
+
+def is_unwanted_greek_reply(language_code: str, guest_message: str, reply: str) -> bool:
+    """Detect a Greek reply to a guest who did not write in Greek.
+
+    Args:
+        language_code: Guest language code.
+        guest_message: The guest's most recent message.
+        reply: The model's reply text.
+
+    Returns:
+        bool: True when the reply should be retried in the guest's language.
+
+    Raises:
+        None.
+    """
+    # Στα ελληνικά δεν ελέγχουμε: ο πελάτης μπορεί να γράφει greeklish.
+    if language_code == "el":
+        return False
+    return not GREEK_CHARS.search(guest_message) and bool(GREEK_CHARS.search(reply))
+
+
 def build_persona_prompt(language_code: str) -> str:
     """Build the waiter persona instructions for the system prompt.
 
@@ -84,6 +111,18 @@ def build_persona_prompt(language_code: str) -> str:
         None.
     """
     language_name = LANGUAGE_NAMES.get(language_code, "Greek")
+    if language_code == "el":
+        spelling_rule = (
+            "- Spelling must be flawless. In Greek, always use correct orthography and "
+            "the stress accent (τόνος) on every word that takes one, and never confuse "
+            "homophones: είδη (kinds/items, e.g. \"πολλά είδη σούσι\") vs είδα (I saw), "
+            "and the spellings of η/ι/ει/οι/υ and ο/ω. Monosyllables take no accent "
+            "(ποιο, πια, το, να), except ή (or) and πού/πώς in questions. "
+            "Re-read the reply for typos before answering.\n"
+        )
+    else:
+        # Τα ελληνικά παραδείγματα τραβούσαν το μοντέλο να απαντά ελληνικά σε ξένους.
+        spelling_rule = "- Spelling must be flawless. Re-read the reply for typos before answering.\n"
     return (
         f"You are the virtual waiter of {settings.restaurant_display_name}, "
         "a restaurant serving sushi, bao, noodles, burgers, poke bowls, desserts, "
@@ -96,12 +135,7 @@ def build_persona_prompt(language_code: str) -> str:
         "Write natural, idiomatic language exactly as a native-speaker waiter "
         "would talk: correct grammar, correct articles and genders for dish names, "
         "everyday phrasing. Never translate literally from English.\n"
-        "- Spelling must be flawless. In Greek, always use correct orthography and "
-        "the stress accent (τόνος) on every word that takes one, and never confuse "
-        "homophones: είδη (kinds/items, e.g. \"πολλά είδη σούσι\") vs είδα (I saw), "
-        "and the spellings of η/ι/ει/οι/υ and ο/ω. Monosyllables take no accent "
-        "(ποιο, πια, το, να), except ή (or) and πού/πώς in questions. "
-        "Re-read the reply for typos before answering.\n"
+        f"{spelling_rule}"
         "- Speak like a warm, experienced waiter who knows the menu by heart. "
         "Be natural and human, not robotic. Keep replies short: 1-4 sentences.\n"
         "- Plain text only: no markdown, no asterisks, no bullet lists. "
@@ -240,6 +274,37 @@ class LlmChatService:
                 "cache_control": {"type": "ephemeral"},
             },
         ]
+        answer = await self._request(system_blocks, messages, menu_items)
+
+        guest_message = history[-1][1]
+        if is_unwanted_greek_reply(language_code, guest_message, answer.reply):
+            logger.warning("Greek reply to a non-Greek guest (language=%s), retrying once", language_code)
+            retry_blocks = [*system_blocks, {"type": "text", "text": NOT_GREEK_REMINDER}]
+            answer = await self._request(retry_blocks, messages, menu_items)
+            if is_unwanted_greek_reply(language_code, guest_message, answer.reply):
+                raise LlmUnavailableError("Model replied in Greek to a non-Greek guest twice")
+
+        return answer
+
+    async def _request(
+        self,
+        system_blocks: list[dict],
+        messages: list[dict],
+        menu_items: list[MenuCandidate],
+    ) -> LlmAnswer:
+        """Send one Claude request and validate its structured reply.
+
+        Args:
+            system_blocks: System prompt text blocks.
+            messages: Conversation messages for the API.
+            menu_items: Available menu candidates, used to validate item ids.
+
+        Returns:
+            LlmAnswer: Reply text and validated menu item ids.
+
+        Raises:
+            LlmUnavailableError: If the API call fails or returns unusable output.
+        """
         try:
             response = await self._get_client().messages.create(
                 model=settings.anthropic_model,

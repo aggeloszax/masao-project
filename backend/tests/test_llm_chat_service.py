@@ -159,3 +159,76 @@ async def test_answer_requires_history_ending_with_user_message() -> None:
 
     with pytest.raises(LlmUnavailableError):
         await service.answer(history=[], menu_items=[], language_code="en")
+
+
+class FakeSequenceMessages:
+    """Returns the given responses in order, one per API call."""
+
+    def __init__(self, responses: list) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.responses[len(self.calls) - 1]
+
+
+def make_sequence_service(responses: list) -> tuple[LlmChatService, FakeSequenceMessages]:
+    service = LlmChatService()
+    fake_messages = FakeSequenceMessages(responses)
+    service._client = SimpleNamespace(messages=fake_messages)
+    return service, fake_messages
+
+
+GREEK_REPLY = {"reply": "Η Emperor Salad κοστίζει 9,50€.", "recommended_item_ids": [1]}
+ENGLISH_REPLY = {"reply": "The Emperor Salad is 9.50€.", "recommended_item_ids": [1]}
+
+
+def test_build_persona_prompt_greek_spelling_rules_only_for_greek() -> None:
+    assert "τόνος" not in build_persona_prompt("en")
+    assert "Spelling must be flawless. Re-read the reply" in build_persona_prompt("en")
+    assert "τόνος" in build_persona_prompt("el")
+
+
+@pytest.mark.asyncio
+async def test_answer_retries_once_when_english_guest_gets_greek_reply() -> None:
+    service, fake = make_sequence_service([make_response(GREEK_REPLY), make_response(ENGLISH_REPLY)])
+
+    answer = await service.answer(
+        history=[("user", "How much is the Emperor Salad?")],
+        menu_items=[make_item(1, "Emperor Salad")],
+        language_code="en",
+    )
+
+    assert answer.reply == "The Emperor Salad is 9.50€."
+    assert len(fake.calls) == 2
+    assert len(fake.calls[0]["system"]) == 2
+    assert "never in Greek" in fake.calls[1]["system"][-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_answer_raises_when_retry_is_still_greek() -> None:
+    service, fake = make_sequence_service([make_response(GREEK_REPLY), make_response(GREEK_REPLY)])
+
+    with pytest.raises(LlmUnavailableError):
+        await service.answer(
+            history=[("user", "How much is the Emperor Salad?")],
+            menu_items=[make_item(1, "Emperor Salad")],
+            language_code="en",
+        )
+
+    assert len(fake.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_answer_does_not_retry_greek_reply_for_greek_guest() -> None:
+    service, fake = make_sequence_service([make_response(GREEK_REPLY)])
+
+    answer = await service.answer(
+        history=[("user", "Posa kanei i Emperor Salad?")],
+        menu_items=[make_item(1, "Emperor Salad")],
+        language_code="el",
+    )
+
+    assert answer.reply == GREEK_REPLY["reply"]
+    assert len(fake.calls) == 1
